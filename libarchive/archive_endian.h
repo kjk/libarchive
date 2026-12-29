@@ -36,6 +36,8 @@
 #error This header is only to be used internally to libarchive.
 #endif
 
+#include <string.h>
+
 /*
  * Disabling inline keyword for compilers known to choke on it:
  * - Watcom C++ in C code.  (For any version?)
@@ -113,6 +115,16 @@ archive_be64dec(const void *pp)
 static inline uint16_t
 archive_le16dec(const void *pp)
 {
+#if defined(_MSC_VER) && !defined(__clang__)
+	/*
+	 * MSVC 14.51 takes the high bit of the expression below for 0 when it
+	 * optimizes "archive_le16dec(p) & 0x8000". Windows is little endian.
+	 */
+	uint16_t v;
+
+	memcpy(&v, pp, sizeof(v));
+	return (v);
+#else
 	unsigned char const *p = (unsigned char const *)pp;
 
 	/* Store into unsigned temporaries before left shifting, to avoid
@@ -122,6 +134,7 @@ archive_le16dec(const void *pp)
 	unsigned int p0 = p[0];
 
 	return ((p1 << 8) | p0);
+#endif
 }
 
 static inline uint32_t
