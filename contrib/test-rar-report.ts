@@ -1,0 +1,263 @@
+// Compares what libarchive unpacks from all .cbr and .rar files in a directory
+// with what unrar does.
+//
+//   bun contrib/test-rar-report.ts DIR --unrar PATH --sha1 PATH [--jobs N] [--only TEXT] [--new]
+//
+// --sha1 is the test-rar-sha1 program, built with cmake -DENABLE_TEST_RAR=ON.
+// --only is for the archives with TEXT in their path, --new for those that
+// aren't in the report yet, to go on after an interrupted run.
+//
+// DIR/libarchive-report.txt has for each archive its path relative to DIR, the
+// SHA-1 and the name of each file in it as unpacked by unrar, and the verdict:
+//
+//   dir/name.cbr
+//     <sha1> <name>
+//     unrar-failed <name>
+//   +match
+//
+// or -match if libarchive doesn't unpack all of the files with a SHA-1 to the
+// same. An archive that is in the report already isn't unpacked with unrar
+// again, so later runs need no unrar unless there are new archives.
+// DIR/libarchive-broken.txt has the archives with -match, and why.
+//
+// Archives that aren't RAR files, whatever their name, are left out, and so are
+// volumes other than the first.
+
+import { appendFileSync, closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync } from "node:fs";
+import { readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+type Item = { sha1: string; name: string }; // sha1 is "" when unrar failed
+type Archive = { path: string; items: Item[]; match?: boolean; why?: string };
+
+const args = process.argv.slice(2);
+function option(name: string, def = ""): string {
+  const i = args.indexOf(name);
+  return i < 0 ? def : args.splice(i, 2)[1];
+}
+const UNRAR = option("--unrar", "unrar");
+const SHA1 = option("--sha1", "test-rar-sha1");
+const JOBS = parseInt(option("--jobs", "6"));
+const ONLY = option("--only");
+const NEW = args.includes("--new") && args.splice(args.indexOf("--new"), 1).length > 0;
+const DIR = args[0];
+if (!DIR) {
+  console.error("usage: bun test-rar-report.ts DIR --unrar PATH --sha1 PATH [--jobs N] [--only TEXT] [--new]");
+  process.exit(2);
+}
+const REPORT = join(DIR, "libarchive-report.txt");
+const BROKEN = join(DIR, "libarchive-broken.txt");
+const TIMEOUT = 15 * 60 * 1000;
+
+function readReport(): Map<string, Archive> {
+  const res = new Map<string, Archive>();
+  if (!existsSync(REPORT)) return res;
+  let cur: Archive | undefined;
+  for (const line of readFileSync(REPORT, "utf8").split("\n")) {
+    if (line === "") continue;
+    if (line === "+match" || line === "-match") {
+      // without a verdict an archive isn't complete
+      if (cur) res.set(cur.path, { ...cur, match: line === "+match" });
+      cur = undefined;
+    } else if (line.startsWith("  ")) {
+      const i = line.indexOf(" ", 2);
+      const sha1 = line.slice(2, i);
+      cur?.items.push({ sha1: sha1 === "unrar-failed" ? "" : sha1, name: line.slice(i + 1) });
+    } else {
+      cur = { path: line, items: [] };
+    }
+  }
+  return res;
+}
+
+function format(a: Archive): string {
+  const items = a.items.map((it) => "  " + (it.sha1 || "unrar-failed") + " " + it.name + "\n");
+  return a.path + "\n" + items.join("") + (a.match ? "+match" : "-match") + "\n";
+}
+
+function writeAtomic(path: string, text: string) {
+  writeFileSync(path + ".tmp", text);
+  renameSync(path + ".tmp", path);
+}
+
+function* walk(rel: string): Generator<string> {
+  const entries = readdirSync(join(DIR, rel), { withFileTypes: true });
+  entries.sort((a, b) => (a.name < b.name ? -1 : 1));
+  for (const e of entries) {
+    const path = rel ? rel + "/" + e.name : e.name;
+    if (e.isDirectory()) yield* walk(path);
+    else if (/\.(cbr|rar)$/i.test(e.name)) yield path;
+  }
+}
+
+// "" for a RAR file, else what it is
+function notRar(path: string): string {
+  const buf = Buffer.alloc(8);
+  const fd = openSync(path, "r");
+  const n = readSync(fd, buf, 0, 8, 0);
+  closeSync(fd);
+  const hex = buf.toString("hex");
+  if (hex.startsWith("526172211a07")) return "";
+  if (n === 0) return "empty";
+  if (hex.startsWith("504b")) return "zip";
+  if (hex.startsWith("377abcaf")) return "7z";
+  if (hex.startsWith("25504446")) return "pdf";
+  return "unknown";
+}
+
+type Run = { code: number; out: Uint8Array };
+async function run(cmd: string[]): Promise<Run> {
+  const p = Bun.spawn(cmd, { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
+  const timer = setTimeout(() => p.kill(), TIMEOUT);
+  const out = new Uint8Array(await new Response(p.stdout).arrayBuffer());
+  const code = await p.exited;
+  clearTimeout(timer);
+  return { code, out };
+}
+
+const SWITCHES = ["-cfg-", "-p-", "-c-"];
+const sha1Of = (data: Uint8Array) => createHash("sha1").update(data).digest("hex");
+
+type Listed = { name: string; size: number };
+function parseList(text: string): Listed[] {
+  const res: Listed[] = [];
+  let name = "";
+  let type = "";
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^ *(Name|Type|Size): (.*)$/);
+    if (!m) continue;
+    if (m[1] === "Name") {
+      name = m[2];
+      type = "";
+    } else if (m[1] === "Type") {
+      type = m[2];
+      if (type !== "Directory") res.push({ name: name.replaceAll("\\", "/"), size: -1 });
+    } else if (type !== "" && type !== "Directory") {
+      res[res.length - 1].size = parseInt(m[2]);
+    }
+  }
+  return res;
+}
+
+// what unrar unpacks, or an error
+async function unpackWithUnrar(path: string): Promise<Item[] | string> {
+  const list = await run([UNRAR, "lt", "-scFR", ...SWITCHES, path]);
+  const text = new TextDecoder().decode(list.out);
+  if (/^Details: .*volume/m.test(text) && !/^Details: .*volume 1\b/m.test(text)) return "not the first volume";
+  const files = parseList(text);
+  // the files one after the other
+  const all = await run([UNRAR, "p", "-inul", ...SWITCHES, path]);
+  const total = files.reduce((n, f) => n + f.size, 0);
+  if (list.code === 0 && all.code === 0 && files.every((f) => f.size >= 0) && total === all.out.length) {
+    let pos = 0;
+    return files.map((f) => {
+      const sha1 = sha1Of(all.out.subarray(pos, pos + f.size));
+      pos += f.size;
+      return { sha1, name: f.name };
+    });
+  }
+  if (files.length === 0) return "unrar can't list it";
+  // some failed: they aren't in the directory
+  const tmp = mkdtempSync(join(tmpdir(), "test-rar-"));
+  try {
+    await run([UNRAR, "x", "-inul", "-o+", "-y", ...SWITCHES, path, tmp + "/"]);
+    return files.map((f) => {
+      try {
+        const data = readFileSync(join(tmp, f.name));
+        return { sha1: f.size < 0 || data.length === f.size ? sha1Of(data) : "", name: f.name };
+      } catch {
+        return { sha1: "", name: f.name };
+      }
+    });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// sets match and why
+async function checkLibarchive(a: Archive) {
+  const res = await run([SHA1, join(DIR, a.path)]);
+  const got: { result: string; name: string }[] = [];
+  let fatal = "";
+  for (const line of new TextDecoder().decode(res.out).split("\n")) {
+    if (line === "") continue;
+    const i = line.lastIndexOf("\t");
+    const result = line.slice(0, i);
+    if (result.startsWith("fatal ")) fatal = result.slice(6);
+    else got.push({ result, name: line.slice(i + 1).replaceAll("\\", "/") });
+  }
+  const why: string[] = [];
+  if (res.code !== 0 && res.code !== 1) why.push("crashed or timed out: exit code " + res.code);
+  a.items.forEach((it, i) => {
+    if (!it.sha1) return;
+    const g = got[i];
+    if (!g) why.push("missing: " + it.name);
+    else if (g.result.startsWith("error ")) why.push(g.result.slice(6) + ": " + it.name);
+    else if (g.result !== it.sha1) why.push("different data: " + it.name);
+    else if (g.name !== it.name) why.push("different name: " + it.name + " is " + g.name);
+  });
+  if (got.length > a.items.length) why.push("extra files: " + (got.length - a.items.length));
+  a.match = why.length === 0;
+  if (!a.match && fatal) why.unshift("stopped: " + fatal);
+  a.why = why.slice(0, 3).join("\n  ") + (why.length > 3 ? "\n  and " + (why.length - 3) + " more" : "");
+}
+
+const old = readReport();
+const done = new Map(old);
+const skipped = new Map<string, string[]>();
+const results: Archive[] = [];
+console.log(old.size + " archives in the report");
+
+// shared by the workers, so that testing starts before all is listed
+const paths = walk("");
+let finished = 0;
+async function worker() {
+  for (let n = paths.next(); !n.done; n = paths.next()) {
+    const path = n.value;
+    if (!path.includes(ONLY) || (NEW && old.has(path))) continue;
+    const full = join(DIR, path);
+    const skip = (why: string) => skipped.set(why, [...(skipped.get(why) ?? []), path]);
+    try {
+      const known = old.get(path);
+      const other = known ? "" : notRar(full);
+      if (other) {
+        skip(other);
+        continue;
+      }
+      const items = known ? known.items : await unpackWithUnrar(full);
+      if (typeof items === "string") {
+        skip(items);
+        continue;
+      }
+      const a: Archive = { path, items };
+      await checkLibarchive(a);
+      // appended, so that an interrupted run goes on from here
+      if (!known) appendFileSync(REPORT, format(a));
+      done.set(path, a);
+      results.push(a);
+      if (!a.match) console.log("-match " + path + "\n  " + a.why);
+    } catch (e) {
+      skip("failed to test: " + e);
+    } finally {
+      if (++finished % 200 === 0) console.log(finished + " done, at " + path);
+    }
+  }
+}
+await Promise.all(Array.from({ length: JOBS }, worker));
+
+const sorted = [...done.values()].sort((a, b) => (a.path < b.path ? -1 : 1));
+writeAtomic(REPORT, sorted.map(format).join(""));
+const broken = sorted.filter((a) => !a.match);
+// with --only the reason for the others isn't known
+writeAtomic(BROKEN, broken.map((a) => a.path + "\n" + (a.why ? "  " + a.why + "\n" : "")).join(""));
+
+const failed = results.filter((a) => !a.match).length;
+const unrarFailed = results.filter((a) => a.items.some((it) => !it.sha1)).length;
+console.log("tested " + results.length + ": " + (results.length - failed) + " match, " + failed + " don't");
+console.log("unrar can't unpack all files of " + unrarFailed);
+for (const [why, list] of skipped) {
+  console.log("skipped " + list.length + ": " + why);
+  if (why !== "zip") for (const p of list.slice(0, 20)) console.log("  " + p);
+}
