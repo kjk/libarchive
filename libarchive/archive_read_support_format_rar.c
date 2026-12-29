@@ -123,6 +123,7 @@
 /* PPMd Variant H */
 #define COMPRESS_METHOD_GOOD    0x34
 #define COMPRESS_METHOD_BEST    0x35
+#define COMPRESS_METHOD_MAC     0x36 /* made by RAR 2 for Mac OS */
 
 #define CRC_POLYNOMIAL 0xEDB88320
 
@@ -1171,6 +1172,7 @@ archive_read_format_rar_read_data(struct archive_read *a, const void **buff,
   case COMPRESS_METHOD_NORMAL:
   case COMPRESS_METHOD_GOOD:
   case COMPRESS_METHOD_BEST:
+  case COMPRESS_METHOD_MAC:
     ret = read_data_compressed(a, buff, size, offset, 0);
     if (ret != ARCHIVE_EOF && ret != ARCHIVE_OK && ret != ARCHIVE_WARN) {
       __archive_ppmd7_functions.Ppmd7_Free(&rar->ppmd7_context);
@@ -1514,6 +1516,24 @@ read_header(struct archive_read *a, struct archive_entry *entry,
   /* File Header CRC check. */
   crc32_computed = __archive_crc32(crc32_computed, h, header_size - 7);
   crc32_read = archive_le16dec(rar_header.crc);
+  if ((crc32_computed & 0xffff) != crc32_read &&
+      (rar->file_flags & FHD_COMMENT)) {
+    /*
+     * RAR 2 and older put the comment of a file at the end of its header, but
+     * not in the checksum.
+     */
+    int64_t commented_size;
+
+    memcpy(&file_header, h, sizeof(file_header));
+    commented_size = sizeof(file_header) +
+        archive_le16dec(file_header.name_size);
+    if (rar->file_flags & FHD_LARGE)
+      commented_size += 8;
+    if (commented_size <= header_size - 7) {
+      crc32_computed = __archive_crc32(0, (const char *)&rar_header + 2, 7 - 2);
+      crc32_computed = __archive_crc32(crc32_computed, h, commented_size);
+    }
+  }
   if ((crc32_computed & 0xffff) != crc32_read) {
 #ifndef DONT_FAIL_ON_CRC_ERROR
     archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
@@ -1868,6 +1888,14 @@ read_header(struct archive_read *a, struct archive_entry *entry,
   case OS_MAC_OS:
   case OS_BEOS:
     rar->mode = (__LA_MODE_T)archive_le32dec(file_header.file_attr);
+    /* RAR 2 for Mac OS writes MS-DOS attributes. */
+    if (file_header.host_os == OS_MAC_OS && (rar->mode & AE_IFMT) == 0) {
+      if (rar->mode & FILE_ATTRIBUTE_DIRECTORY)
+        rar->mode = AE_IFDIR | S_IXUSR | S_IXGRP | S_IXOTH;
+      else
+        rar->mode = AE_IFREG;
+      rar->mode |= S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
+    }
     break;
 
   default:
