@@ -351,6 +351,7 @@ struct rar
   int64_t offset_outgoing;
   int64_t offset_seek;
   int64_t solid_offset;
+  char solid_broken; /* packed data before this solid entry wasn't unpacked */
   char valid;
   unsigned int unp_offset;
   unsigned int unp_buffer_size;
@@ -436,6 +437,7 @@ static int archive_read_format_rar_read_header(struct archive_read *,
 static int archive_read_format_rar_read_data(struct archive_read *,
     const void **, size_t *, int64_t *);
 static int archive_read_format_rar_read_data_skip(struct archive_read *a);
+static int skip_packed_data(struct archive_read *a);
 static int64_t archive_read_format_rar_seek_data(struct archive_read *, int64_t,
     int);
 static int archive_read_format_rar_cleanup(struct archive_read *);
@@ -1145,8 +1147,17 @@ archive_read_format_rar_read_data(struct archive_read *a, const void **buff,
   *buff = NULL;
   if (rar->entry_eof || rar->offset_seek >= rar->unp_size) {
     *size = 0;
-    *offset = rar->offset;
+    *offset = rar->offset - rar->entry_start_offset;
     return (ARCHIVE_EOF);
+  }
+
+  if (rar->solid_broken && (rar->file_flags & FHD_SOLID) &&
+      rar->compression_method != COMPRESS_METHOD_STORE) {
+    *size = 0;
+    *offset = 0;
+    archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
+                      "Solid RAR entry depends on data that was not unpacked");
+    return (ARCHIVE_FAILED);
   }
 
   switch (rar->compression_method)
@@ -1181,6 +1192,42 @@ static int
 archive_read_format_rar_read_data_skip(struct archive_read *a)
 {
   struct rar *rar = a->format->data;
+  const void *buff;
+  size_t size;
+  int64_t offset;
+  int ret;
+
+  /*
+   * The entries after this one in a solid archive refer to its data, so it
+   * has to be unpacked even though nobody wants it. If that can't be done,
+   * skip it anyway: the headers that follow can still be read.
+   */
+  if (!rar->entry_eof && rar->compression_method != COMPRESS_METHOD_STORE) {
+    if ((rar->main_flags & MHD_SOLID) && !(rar->file_flags & FHD_PASSWORD) &&
+        !rar->solid_broken) {
+      do {
+        ret = archive_read_format_rar_read_data(a, &buff, &size, &offset);
+      } while (ret == ARCHIVE_OK || ret == ARCHIVE_WARN);
+      if (ret == ARCHIVE_FATAL)
+        return (ret);
+      if (ret != ARCHIVE_EOF) {
+        /* A wrong checksum is only found once all of it is unpacked. */
+        if (rar->solid_offset != rar->entry_start_offset + rar->unp_size)
+          rar->solid_broken = 1;
+        archive_clear_error(&a->archive);
+      }
+    } else
+      rar->solid_broken = 1;
+  }
+
+  return (skip_packed_data(a));
+}
+
+/* Skip what is left of the packed data of the current entry. */
+static int
+skip_packed_data(struct archive_read *a)
+{
+  struct rar *rar = a->format->data;
   int64_t bytes_skipped;
   int ret;
 
@@ -1206,7 +1253,7 @@ archive_read_format_rar_read_data_skip(struct archive_read *a)
       ret = archive_read_format_rar_read_header(a, a->entry);
     if (ret != (ARCHIVE_OK))
       return ret;
-    return archive_read_format_rar_read_data_skip(a);
+    return skip_packed_data(a);
   }
 
   return (ARCHIVE_OK);
@@ -1830,12 +1877,10 @@ read_header(struct archive_read *a, struct archive_entry *entry,
   }
 
   rar->bytes_unconsumed = 0;
-  if (rar->file_flags & FHD_SOLID) {
-    if (rar->lzss.window == NULL) {
-      archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
-                        "Solid RAR entry without initialized dictionary");
-      return (ARCHIVE_FATAL);
-    }
+  if (!(rar->file_flags & FHD_SOLID))
+    rar->solid_broken = 0;
+  /* Without a window nothing was unpacked yet: start as if not solid. */
+  if ((rar->file_flags & FHD_SOLID) && rar->lzss.window != NULL) {
     rar->offset = rar->solid_offset;
     if (rar->offset == 0)
       rar->offset = rar->lzss.position;
@@ -2067,7 +2112,7 @@ read_data_stored(struct archive_read *a, const void **buff, size_t *size,
   {
     *buff = NULL;
     *size = 0;
-    *offset = rar->offset;
+    *offset = rar->offset - rar->entry_start_offset;
     if (rar->file_crc != rar->crc_calculated) {
 #ifndef DONT_FAIL_ON_CRC_ERROR
       archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
@@ -2088,7 +2133,7 @@ read_data_stored(struct archive_read *a, const void **buff, size_t *size,
   }
 
   *size = bytes_avail;
-  *offset = rar->offset;
+  *offset = rar->offset - rar->entry_start_offset;
   rar->offset += bytes_avail;
   rar->offset_seek += bytes_avail;
   rar->bytes_remaining -= bytes_avail;
@@ -2164,7 +2209,7 @@ read_data_compressed(struct archive_read *a, const void **buff, size_t *size,
       }
       *buff = NULL;
       *size = 0;
-      *offset = rar->offset;
+      *offset = rar->offset - rar->entry_start_offset;
       if (rar->file_crc != rar->crc_calculated) {
 #ifndef DONT_FAIL_ON_CRC_ERROR
         archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
@@ -2174,7 +2219,7 @@ read_data_compressed(struct archive_read *a, const void **buff, size_t *size,
       }
       if (RAR_IS_V20_VERSION(rar->unp_version) &&
           (rar->file_flags & FHD_SOLID) == 0) {
-        ret = archive_read_format_rar_read_data_skip(a);
+        ret = skip_packed_data(a);
         if (ret < ARCHIVE_WARN)
           return (ret);
       }
