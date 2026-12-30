@@ -372,6 +372,7 @@ struct rar
   unsigned int dictionary_size;
   char entry_eof;
   uint32_t crc_calculated;
+  int64_t crc_offset; /* for stored files, the end of the data in the CRC */
   int found_first_header;
   char has_endarc_header;
   struct data_block_offsets *dbo;
@@ -1194,6 +1195,22 @@ archive_read_format_rar_read_data(struct archive_read *a, const void **buff,
   if (rar->entry_eof || rar->offset_seek >= rar->unp_size) {
     *size = 0;
     *offset = rar->offset - rar->entry_start_offset;
+    /*
+     * The CRC can only be checked if all of the data was read, which is not so
+     * after a seek. In a split file only the last header has the CRC of all
+     * parts.
+     */
+    if (!rar->entry_eof &&
+        rar->compression_method == COMPRESS_METHOD_STORE &&
+        rar->crc_offset == rar->unp_size &&
+        !(rar->file_flags & FHD_SPLIT_AFTER) &&
+        rar->file_crc != rar->crc_calculated) {
+#ifndef DONT_FAIL_ON_CRC_ERROR
+      archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
+                        "File CRC error");
+      return (ARCHIVE_FAILED);
+#endif
+    }
     return (ARCHIVE_EOF);
   }
 
@@ -1997,6 +2014,7 @@ read_header(struct archive_read *a, struct archive_entry *entry,
   rar->br.avail_in = 0;
   rar->br.next_in = NULL;
   rar->crc_calculated = 0;
+  rar->crc_offset = 0;
   rar->entry_eof = 0;
   rar->valid = 1;
   rar->ppmd_eod = 0;
@@ -2221,13 +2239,20 @@ read_data_stored(struct archive_read *a, const void **buff, size_t *size,
 
   *size = bytes_avail;
   *offset = rar->offset - rar->entry_start_offset;
+  /* Calculate File CRC, leaving out data that doesn't continue it. */
+  if (rar->offset_seek == 0) {
+    rar->crc_calculated = 0;
+    rar->crc_offset = 0;
+  }
+  if (rar->offset_seek == rar->crc_offset) {
+    rar->crc_calculated = __archive_crc32(rar->crc_calculated, *buff,
+      bytes_avail);
+    rar->crc_offset += bytes_avail;
+  }
   rar->offset += bytes_avail;
   rar->offset_seek += bytes_avail;
   rar->bytes_remaining -= bytes_avail;
   rar->bytes_unconsumed = bytes_avail;
-  /* Calculate File CRC. */
-  rar->crc_calculated = __archive_crc32(rar->crc_calculated, *buff,
-    bytes_avail);
   return (ARCHIVE_OK);
 }
 

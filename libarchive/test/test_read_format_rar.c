@@ -4597,3 +4597,63 @@ DEFINE_TEST(test_read_format_rar_old_subblock)
   assertEqualIntA(a, ARCHIVE_OK, archive_read_close(a));
   assertEqualInt(ARCHIVE_OK, archive_read_free(a));
 }
+
+DEFINE_TEST(test_read_format_rar_stored_bad_crc)
+{
+  /* Two stored files. A byte of a.txt was changed after it was packed. */
+  static const unsigned char archive[] = {
+    0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00, 0xcf, 0x90, 0x73, 0x00, 0x00,
+    0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd7, 0x7e, 0x74, 0x00,
+    0x80, 0x25, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x02,
+    0x42, 0xd4, 0x16, 0x02, 0x21, 0x5a, 0x21, 0x5a, 0x1d, 0x30, 0x05, 0x00,
+    0x20, 0x00, 0x00, 0x00, 0x61, 0x2e, 0x74, 0x78, 0x74, 0x67, 0x6f, 0x6f,
+    0x66, 0x20, 0x64, 0x61, 0x74, 0x61, 0x0a, 0x43, 0x93, 0x74, 0x00, 0x80,
+    0x25, 0x00, 0x07, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x02, 0xe2,
+    0x9c, 0x53, 0xa5, 0x21, 0x5a, 0x21, 0x5a, 0x1d, 0x30, 0x05, 0x00, 0x20,
+    0x00, 0x00, 0x00, 0x62, 0x2e, 0x74, 0x78, 0x74, 0x73, 0x74, 0x6f, 0x72,
+    0x65, 0x64, 0x0a, 0xc4, 0x3d, 0x7b, 0x00, 0x40, 0x07, 0x00
+  };
+  struct archive_entry *ae;
+  struct archive *a;
+  char buff[64];
+  int i;
+
+  assert((a = archive_read_new()) != NULL);
+  assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_rar(a));
+  assertEqualIntA(a, ARCHIVE_OK,
+      archive_read_open_memory(a, archive, sizeof(archive)));
+
+  /* The error comes once all of the data was read. */
+  assertEqualIntA(a, ARCHIVE_OK, archive_read_next_header(a, &ae));
+  assertEqualString("a.txt", archive_entry_pathname(ae));
+  assertEqualIntA(a, 10, archive_read_data(a, buff, 10));
+  assertEqualMem("goof data\n", buff, 10);
+  assertEqualIntA(a, ARCHIVE_FAILED, archive_read_data(a, buff, 10));
+  assertEqualString("File CRC error", archive_error_string(a));
+
+  /* Nothing can be said about a part of the data. */
+  assertEqualInt(5, archive_seek_data(a, 5, SEEK_SET));
+  assertEqualIntA(a, 5, archive_read_data(a, buff, 5));
+  assertEqualMem("data\n", buff, 5);
+
+  /* Reading all of it again. */
+  assertEqualInt(0, archive_seek_data(a, 0, SEEK_SET));
+  assertEqualIntA(a, ARCHIVE_FAILED, archive_read_data(a, buff, sizeof(buff)));
+
+  /* The file after it is fine, also when read in parts or again. */
+  assertEqualIntA(a, ARCHIVE_OK, archive_read_next_header(a, &ae));
+  assertEqualString("b.txt", archive_entry_pathname(ae));
+  assertEqualInt(3, archive_seek_data(a, 3, SEEK_SET));
+  assertEqualIntA(a, 4, archive_read_data(a, buff, sizeof(buff)));
+  assertEqualMem("red\n", buff, 4);
+  for (i = 0; i < 2; i++) {
+    assertEqualInt(0, archive_seek_data(a, 0, SEEK_SET));
+    assertEqualIntA(a, 3, archive_read_data(a, buff, 3));
+    assertEqualIntA(a, 4, archive_read_data(a, buff + 3, sizeof(buff) - 3));
+    assertEqualMem("stored\n", buff, 7);
+  }
+
+  assertEqualIntA(a, ARCHIVE_EOF, archive_read_next_header(a, &ae));
+  assertEqualIntA(a, ARCHIVE_OK, archive_read_close(a));
+  assertEqualInt(ARCHIVE_OK, archive_read_free(a));
+}
