@@ -20,8 +20,9 @@
 // again, so later runs need no unrar unless there are new archives.
 // DIR/libarchive-broken.txt has the archives with -match, and why.
 //
-// Archives that aren't RAR files, whatever their name, are left out, and so are
-// volumes other than the first.
+// Files that don't start like a RAR file, whatever their name, are ignored: they
+// are never in the report or a failure, only counted by type at the end. Volumes
+// other than the first are left out too.
 
 import { appendFileSync, closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync } from "node:fs";
 import { readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -92,18 +93,37 @@ function* walk(rel: string): Generator<string> {
   }
 }
 
-// "" for a RAR file, else what it is
-function notRar(path: string): string {
-  const buf = Buffer.alloc(8);
+// by the first bytes, in hex
+const SIGNATURES: [string, string][] = [
+  ["526172211a0700", "rar"], // 1.5 to 4
+  ["526172211a070100", "rar"], // 5 and later
+  ["504b0304", "zip"],
+  ["504b0506", "zip"], // no files
+  ["504b0708", "zip"], // split
+  ["377abcaf271c", "7z"],
+  ["25504446", "pdf"],
+  ["1f8b", "gzip"],
+  ["425a68", "bzip2"],
+  ["fd377a585a00", "xz"],
+  ["41542654464f524d", "djvu"],
+  ["ffd8ff", "jpeg"],
+  ["89504e47", "png"],
+  ["47494638", "gif"],
+  ["4d5a", "exe"],
+];
+
+function fileType(path: string): string {
+  const buf = Buffer.alloc(262);
   const fd = openSync(path, "r");
-  const n = readSync(fd, buf, 0, 8, 0);
+  const n = readSync(fd, buf, 0, buf.length, 0);
   closeSync(fd);
-  const hex = buf.toString("hex");
-  if (hex.startsWith("526172211a07")) return "";
   if (n === 0) return "empty";
-  if (hex.startsWith("504b")) return "zip";
-  if (hex.startsWith("377abcaf")) return "7z";
-  if (hex.startsWith("25504446")) return "pdf";
+  const hex = buf.toString("hex", 0, n);
+  const found = SIGNATURES.find(([start]) => hex.startsWith(start));
+  if (found) return found[1];
+  if (buf.toString("latin1", 257, 262) === "ustar") return "tar";
+  if (buf.toString("latin1", 7, 14) === "**ACE**") return "ace";
+  if (/^0+$/.test(hex)) return "zeros";
   return "unknown";
 }
 
@@ -206,7 +226,8 @@ async function checkLibarchive(a: Archive) {
 
 const old = readReport();
 const done = new Map(old);
-const skipped = new Map<string, string[]>();
+const ignored = new Map<string, string[]>(); // not RAR files, by type
+const skipped = new Map<string, string[]>(); // RAR files not tested, by reason
 const results: Archive[] = [];
 console.log(old.size + " archives in the report");
 
@@ -220,12 +241,13 @@ async function worker() {
     const full = join(DIR, path);
     const skip = (why: string) => skipped.set(why, [...(skipped.get(why) ?? []), path]);
     try {
-      const known = old.get(path);
-      const other = known ? "" : notRar(full);
-      if (other) {
-        skip(other);
+      const type = fileType(full);
+      if (type !== "rar") {
+        ignored.set(type, [...(ignored.get(type) ?? []), path]);
+        done.delete(path); // in case it was a RAR file before
         continue;
       }
+      const known = old.get(path);
       const items = known ? known.items : await unpackWithUnrar(full);
       if (typeof items === "string") {
         skip(items);
@@ -257,7 +279,12 @@ const failed = results.filter((a) => !a.match).length;
 const unrarFailed = results.filter((a) => a.items.some((it) => !it.sha1)).length;
 console.log("tested " + results.length + ": " + (results.length - failed) + " match, " + failed + " don't");
 console.log("unrar can't unpack all files of " + unrarFailed);
-for (const [why, list] of skipped) {
-  console.log("skipped " + list.length + ": " + why);
-  if (why !== "zip") for (const p of list.slice(0, 20)) console.log("  " + p);
+function printList(title: string, list: string[]) {
+  console.log(title);
+  for (const p of list.slice(0, 20)) console.log("    " + p);
+  if (list.length > 20) console.log("    and " + (list.length - 20) + " more");
 }
+for (const [why, list] of skipped) printList("not tested, " + why + ": " + list.length, list);
+const count = [...ignored.values()].reduce((n, list) => n + list.length, 0);
+console.log("ignored " + count + " files that aren't RAR files");
+for (const [type, list] of ignored) printList("  " + type + ": " + list.length, type === "zip" ? [] : list);
