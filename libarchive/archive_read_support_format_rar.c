@@ -141,6 +141,7 @@
 #define LENGTHCODE_SIZE20    28
 #define BITCODE_SIZE20       19
 #define AUDIOCODE_SIZE20     257
+#define AUDIO_CHANNELS20     4
 #define HUFFMAN_TABLE_SIZE20 \
   MAINCODE_SIZE20 + OFFSETCODE_SIZE20 + LENGTHCODE_SIZE20
 
@@ -311,6 +312,17 @@ struct audio_state
   uint8_t lastbyte;
 };
 
+/* The predictor for a channel of RAR 2.0 audio blocks. */
+struct audio_state20
+{
+  int weight[5];
+  int delta[4];
+  int lastdelta;
+  unsigned int error[11];
+  unsigned int count;
+  uint8_t lastbyte;
+};
+
 struct rar
 {
   /* Entries from main RAR header */
@@ -382,10 +394,16 @@ struct rar
   unsigned int numlowoffsetrepeats;
   char start_new_table;
   char tables_read20;
-  unsigned char oldtable20[AUDIOCODE_SIZE20 * 4];
+  unsigned char oldtable20[AUDIOCODE_SIZE20 * AUDIO_CHANNELS20];
   struct huffman_decode_table maincode20;
   struct huffman_decode_table offsetcode20;
   struct huffman_decode_table lengthcode20;
+  char is_audio_block20;
+  unsigned int audio_channels20;
+  unsigned int audio_channel20; /* of the next byte */
+  int audio_channel_delta20; /* of the last byte, in any channel */
+  struct audio_state20 audio20[AUDIO_CHANNELS20];
+  struct huffman_decode_table audiocode20[AUDIO_CHANNELS20];
 
   /* Filters */
   struct rar_filters filters;
@@ -941,7 +959,7 @@ archive_read_format_rar_read_header(struct archive_read *a,
   struct rar *rar = a->format->data;
   const void *h;
   const char *p;
-  int64_t skip;
+  int64_t skip, data_size;
   char head_type;
   int ret;
   unsigned flags;
@@ -1039,6 +1057,19 @@ archive_read_format_rar_read_header(struct archive_read *a,
       }
 
       crc32_val = __archive_crc32(0, p + 2, skip - 2);
+      if ((crc32_val & 0xffff) != archive_le16dec(p) &&
+          (rar->main_flags & MHD_COMMENT)) {
+        /*
+         * RAR 2 and older put the comment of the archive at the end of this
+         * header, but not in the checksum.
+         */
+        size_t commented_size = 7 + sizeof(rar->reserved1) +
+            sizeof(rar->reserved2);
+
+        if (rar->main_flags & MHD_ENCRYPTVER)
+          commented_size++;
+        crc32_val = __archive_crc32(0, p + 2, commented_size - 2);
+      }
       if ((crc32_val & 0xffff) != archive_le16dec(p)) {
 #ifndef DONT_FAIL_ON_CRC_ERROR
         archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
@@ -1065,6 +1096,7 @@ archive_read_format_rar_read_header(struct archive_read *a,
           "Invalid header size too small");
         return (ARCHIVE_FATAL);
       }
+      data_size = 0;
       if (flags & HD_ADD_SIZE_PRESENT)
       {
         if (skip < 7 + 4) {
@@ -1078,7 +1110,7 @@ archive_read_format_rar_read_header(struct archive_read *a,
           return (ARCHIVE_FATAL);
         }
         p = h;
-        skip += archive_le32dec(p + 7);
+        data_size = archive_le32dec(p + 7);
       }
 
       /* Skip over the 2-byte CRC at the beginning of the header. */
@@ -1086,7 +1118,11 @@ archive_read_format_rar_read_header(struct archive_read *a,
       __archive_read_consume(a, 2);
       skip -= 2;
 
-      /* Skim the entire header and compute the CRC. */
+      /*
+       * Skim the entire header and compute the CRC. In the old blocks of
+       * RAR 2 the checksum can be only for the header, as in PROTECT_HEAD, or
+       * for the data after it too, as in SUB_HEAD.
+       */
       crc32_val = 0;
       while (skip > 0) {
         unsigned to_read;
@@ -1103,6 +1139,10 @@ archive_read_format_rar_read_header(struct archive_read *a,
         crc32_val = __archive_crc32(crc32_val, p, to_read);
         __archive_read_consume(a, to_read);
         skip -= to_read;
+        if (skip == 0 && (crc32_val & 0xffff) != crc32_expected) {
+          skip = data_size;
+          data_size = 0;
+        }
       }
       if ((crc32_val & 0xffff) != crc32_expected) {
 #ifndef DONT_FAIL_ON_CRC_ERROR
@@ -1110,6 +1150,11 @@ archive_read_format_rar_read_header(struct archive_read *a,
           "Header CRC error");
         return (ARCHIVE_FATAL);
 #endif
+      }
+      if (data_size > 0 && __archive_read_consume(a, data_size) < 0) {
+        archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
+          "Bad RAR file");
+        return (ARCHIVE_FATAL);
       }
       if (head_type == ENDARC_HEAD)
         return (ARCHIVE_EOF);
@@ -1243,6 +1288,8 @@ skip_packed_data(struct archive_read *a)
     bytes_skipped = __archive_read_consume(a, rar->bytes_remaining);
     if (bytes_skipped < 0)
       return (ARCHIVE_FATAL);
+    /* This is called again for the next header: do not skip it twice. */
+    rar->bytes_remaining = 0;
   }
 
   /* Compressed data to skip must be read from each header in a multivolume
@@ -1331,7 +1378,10 @@ archive_read_format_rar_seek_data(struct archive_read *a, int64_t offset,
             rar->dbo[rar->cursor].header_size, SEEK_SET);
           if (ret < (ARCHIVE_OK))
             return ret;
+          /* This can be the first part, without FHD_SPLIT_BEFORE. */
+          rar->filename_must_match = 1;
           ret = archive_read_format_rar_read_header(a, a->entry);
+          rar->filename_must_match = 0;
           if (ret != (ARCHIVE_OK))
           {
             archive_set_error(&a->archive, ARCHIVE_ERRNO_MISC,
@@ -1774,8 +1824,12 @@ read_header(struct archive_read *a, struct archive_entry *entry,
     p += filename_size;
   }
 
-  /* Split file in multivolume RAR. No more need to process header. */
+  /*
+   * Split file in multivolume RAR. No more need to process header. The name is
+   * not enough: an archive can have files with the same name in a row.
+   */
   if (rar->filename_save &&
+    (rar->filename_must_match || (rar->file_flags & FHD_SPLIT_BEFORE)) &&
     filename_size == rar->filename_save_size &&
     !memcmp(rar->filename, rar->filename_save, filename_size + 1))
   {
@@ -1928,6 +1982,11 @@ read_header(struct archive_read *a, struct archive_entry *entry,
     rar->oldoffset_ptr = 0;
     memset(rar->lengthtable, 0, sizeof(rar->lengthtable));
     memset(rar->oldtable20, 0, sizeof(rar->oldtable20));
+    rar->is_audio_block20 = 0;
+    rar->audio_channels20 = 1;
+    rar->audio_channel20 = 0;
+    rar->audio_channel_delta20 = 0;
+    memset(rar->audio20, 0, sizeof(rar->audio20));
     __archive_ppmd7_functions.Ppmd7_Free(&rar->ppmd7_context);
     rar->ppmd_valid = 0;
   }
@@ -2915,22 +2974,25 @@ parse_codes20(struct archive_read *a)
   struct rar *rar = (struct rar *)(a->format->data);
   struct rar_br *br = &(rar->br);
   unsigned char bitlengths[BITCODE_SIZE20];
-  unsigned char table[AUDIOCODE_SIZE20 * 4];
+  unsigned char table[AUDIOCODE_SIZE20 * AUDIO_CHANNELS20];
   unsigned int bitfield, tablesize, i;
 
   if (!rar_br_read_ahead(a, br, 16))
     goto truncated_data;
   bitfield = rar_br_bits(br, 16);
-  if (bitfield & 0x8000) {
-    archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
-                      "RAR v2 audio compression is unsupported");
-    return (ARCHIVE_FAILED);
-  }
+  rar->is_audio_block20 = (bitfield & 0x8000) != 0;
   if (!(bitfield & 0x4000))
     memset(rar->oldtable20, 0, sizeof(rar->oldtable20));
   rar_br_consume(br, 2);
 
-  tablesize = HUFFMAN_TABLE_SIZE20;
+  if (rar->is_audio_block20) {
+    rar->audio_channels20 = ((bitfield >> 12) & 3) + 1;
+    if (rar->audio_channel20 >= rar->audio_channels20)
+      rar->audio_channel20 = 0;
+    rar_br_consume(br, 2);
+    tablesize = AUDIOCODE_SIZE20 * rar->audio_channels20;
+  } else
+    tablesize = HUFFMAN_TABLE_SIZE20;
   for (i = 0; i < BITCODE_SIZE20; i++) {
     if (!rar_br_read_ahead(a, br, 4))
       goto truncated_data;
@@ -2982,11 +3044,17 @@ parse_codes20(struct archive_read *a)
     }
   }
 
-  make_decode_table20(&table[0], &rar->maincode20, MAINCODE_SIZE20);
-  make_decode_table20(&table[MAINCODE_SIZE20], &rar->offsetcode20,
-                      OFFSETCODE_SIZE20);
-  make_decode_table20(&table[MAINCODE_SIZE20 + OFFSETCODE_SIZE20],
-                      &rar->lengthcode20, LENGTHCODE_SIZE20);
+  if (rar->is_audio_block20) {
+    for (i = 0; i < rar->audio_channels20; i++)
+      make_decode_table20(&table[i * AUDIOCODE_SIZE20], &rar->audiocode20[i],
+                          AUDIOCODE_SIZE20);
+  } else {
+    make_decode_table20(&table[0], &rar->maincode20, MAINCODE_SIZE20);
+    make_decode_table20(&table[MAINCODE_SIZE20], &rar->offsetcode20,
+                        OFFSETCODE_SIZE20);
+    make_decode_table20(&table[MAINCODE_SIZE20 + OFFSETCODE_SIZE20],
+                        &rar->lengthcode20, LENGTHCODE_SIZE20);
+  }
   memcpy(rar->oldtable20, table, tablesize);
   rar->tables_read20 = 1;
 
@@ -3345,6 +3413,66 @@ make_table_recurse(struct archive_read *a, struct huffman_code *code, int node,
   return ret;
 }
 
+/*
+ * Undo the prediction of a byte in a RAR 2.0 audio block. A byte is predicted
+ * from the byte before it in its channel and the weighted last changes; residue
+ * is how much lower than predicted it is. After every 32 bytes the weight whose
+ * change would have made the predictions better is adjusted.
+ */
+static uint8_t
+decode_audio20(struct rar *rar, uint8_t residue)
+{
+  struct audio_state20 *state = &rar->audio20[rar->audio_channel20];
+  int inputs[5];
+  int predicted, error, i;
+  uint8_t byte;
+
+  state->delta[3] = state->delta[2];
+  state->delta[2] = state->delta[1];
+  state->delta[1] = state->lastdelta - state->delta[0];
+  state->delta[0] = state->lastdelta;
+
+  for (i = 0; i < 4; i++)
+    inputs[i] = state->delta[i];
+  inputs[4] = rar->audio_channel_delta20;
+
+  predicted = 8 * state->lastbyte;
+  for (i = 0; i < 5; i++)
+    predicted += state->weight[i] * inputs[i];
+  byte = (uint8_t)(((unsigned int)predicted >> 3) - residue);
+
+  error = (int8_t)residue * 8;
+  state->error[0] += abs(error);
+  for (i = 0; i < 5; i++) {
+    state->error[1 + i * 2] += abs(error - inputs[i]);
+    state->error[2 + i * 2] += abs(error + inputs[i]);
+  }
+
+  state->lastdelta = (int8_t)(uint8_t)(byte - state->lastbyte);
+  rar->audio_channel_delta20 = state->lastdelta;
+  state->lastbyte = byte;
+
+  if ((++state->count & 0x1f) == 0) {
+    int best = 0;
+
+    for (i = 1; i < 11; i++) {
+      if (state->error[i] < state->error[best])
+        best = i;
+    }
+    memset(state->error, 0, sizeof(state->error));
+    if (best > 0) {
+      int *weight = &state->weight[(best - 1) / 2];
+
+      if (best & 1) {
+        if (*weight >= -16)
+          (*weight)--;
+      } else if (*weight < 16)
+        (*weight)++;
+    }
+  }
+  return (byte);
+}
+
 static int
 expand20(struct archive_read *a, int64_t *end)
 {
@@ -3380,6 +3508,22 @@ expand20(struct archive_read *a, int64_t *end)
 
     if (lzss_position(&rar->lzss) >= *end)
       return (ARCHIVE_OK);
+
+    if (rar->is_audio_block20) {
+      symbol = read_next_symbol20(a,
+          &rar->audiocode20[rar->audio_channel20]);
+      if (symbol < 0)
+        goto bad_data;
+      if (symbol == 256) {
+        if (parse_codes20(a) != ARCHIVE_OK)
+          goto bad_data;
+        continue;
+      }
+      lzss_emit_literal(rar, decode_audio20(rar, (uint8_t)symbol));
+      if (++rar->audio_channel20 == rar->audio_channels20)
+        rar->audio_channel20 = 0;
+      continue;
+    }
 
     symbol = read_next_symbol20(a, &rar->maincode20);
     if (symbol < 0)
