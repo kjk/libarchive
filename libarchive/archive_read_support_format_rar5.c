@@ -163,6 +163,10 @@ enum REDIR_TYPE {
 #define	OWNER_MAXNAMELEN	256
 
 #define	SFX_MAX_READAHEAD	(1024 * 512)
+/* How far to look for an archive after data that isn't a part of it. */
+#define	PREFIX_MAX_READAHEAD	(1024 * 64)
+/* Less than the bid of any format that knows the data, more than raw. */
+#define	PREFIX_BID	2
 
 enum FILTER_TYPE {
 	FILTER_DELTA = 0,   /* Generic pattern. */
@@ -1161,6 +1165,55 @@ static int bid_standard(struct archive_read* a) {
 	return -1;
 }
 
+/* Find an archive that has something else before it, like a web page that was
+ * saved to the same file. Returns its offset, or -1. The signature has to be
+ * followed by a header with the right checksum. */
+static ssize_t find_after_prefix(struct archive_read *a)
+{
+	char signature[sizeof(rar5_signature_xor)];
+	const char *h, *p, *end;
+	ssize_t avail;
+	size_t min = 4096;
+	/* The signature, CRC, size of up to 3 bytes and type. */
+	const size_t needed = sizeof(signature) + 4 + 3 + 1;
+
+	rar5_signature(signature);
+
+	for (;;) {
+		h = __archive_read_ahead(a, min, &avail);
+		if (h == NULL) {
+			/* The file is shorter than that. */
+			if (avail < (ssize_t)needed ||
+			    (h = __archive_read_ahead(a, avail, NULL)) == NULL)
+				return -1;
+			min = PREFIX_MAX_READAHEAD;
+		}
+		if (avail > PREFIX_MAX_READAHEAD)
+			avail = PREFIX_MAX_READAHEAD;
+		end = h + avail - needed + 1;
+		for (p = h; p < end &&
+		    (p = memchr(p, signature[0], end - p)) != NULL; p++) {
+			const char *q = p + sizeof(signature);
+			size_t header_size = 0, i = 0;
+
+			if (memcmp(p, signature, sizeof(signature)) != 0)
+				continue;
+			do {
+				header_size |= (size_t)(q[4 + i] & 0x7f) << (7 * i);
+			} while ((q[4 + i++] & 0x80) != 0 && i < 3);
+			/* The CRC is of the size too. */
+			header_size += i;
+			if (header_size <= (size_t)(h + avail - (q + 4)) &&
+			    __archive_crc32(0, q + 4, header_size) ==
+			    archive_le32dec(q))
+				return p - h;
+		}
+		if (min >= PREFIX_MAX_READAHEAD)
+			return -1;
+		min *= 4;
+	}
+}
+
 static int bid_sfx(struct archive_read *a)
 {
 	const char *h;
@@ -1213,6 +1266,12 @@ static int rar5_bid(struct archive_read* a, int best_bid) {
 		return my_bid;
 	}
 	my_bid = bid_sfx(a);
+	if (my_bid > 0) {
+		return my_bid;
+	}
+	if (best_bid < PREFIX_BID && find_after_prefix(a) > 0) {
+		return PREFIX_BID;
+	}
 	if (my_bid > -1) {
 		return my_bid;
 	}
@@ -2743,6 +2802,11 @@ static int try_skip_sfx(struct archive_read *a)
 			__archive_read_consume(a, skip);
 			total += skip;
 		}
+	} else {
+		ssize_t prefix;
+
+		if (bid_standard(a) < 0 && (prefix = find_after_prefix(a)) > 0)
+			__archive_read_consume(a, prefix);
 	}
 
 	return ARCHIVE_OK;

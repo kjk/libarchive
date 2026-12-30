@@ -1748,3 +1748,47 @@ DEFINE_TEST(test_read_format_rar5_redir_varint_2byte)
 
 	EPILOGUE();
 }
+
+DEFINE_TEST(test_read_format_rar5_after_other_data)
+{
+	/* The first signature isn't followed by a header. */
+	static const char page[] =
+	    "<html>Rar!\x1a\x07\x01\x00 isn't it yet</html>\n";
+	const char reffile[] = "test_read_format_rar5_stored.rar";
+	const size_t prefix = 5000;
+	struct archive_entry *ae;
+	struct archive *a;
+	char *rar, *data;
+	size_t size;
+	la_int64_t bytes = 0;
+	char buff[1024];
+	la_ssize_t n;
+
+	extract_reference_file(reffile);
+	assert((rar = slurpfile(&size, "%s", reffile)) != NULL);
+	assert((data = malloc(prefix + size)) != NULL);
+	if (rar == NULL || data == NULL) {
+		free(rar);
+		free(data);
+		return;
+	}
+	memset(data, 'R', prefix);
+	memcpy(data, page, sizeof(page) - 1);
+	memcpy(data + prefix, rar, size);
+
+	assert((a = archive_read_new()) != NULL);
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_all(a));
+	assertEqualIntA(a, ARCHIVE_OK,
+	    archive_read_open_memory(a, data, prefix + size));
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_next_header(a, &ae));
+	assertEqualInt(ARCHIVE_FORMAT_RAR_V5, archive_format(a));
+	assertEqualString("helloworld.txt", archive_entry_pathname(ae));
+	while ((n = archive_read_data(a, buff, sizeof(buff))) > 0)
+		bytes += n;
+	assertEqualIntA(a, 0, n);
+	assertEqualInt(archive_entry_size(ae), bytes);
+	assertEqualIntA(a, ARCHIVE_EOF, archive_read_next_header(a, &ae));
+	assertEqualInt(ARCHIVE_OK, archive_read_free(a));
+	free(rar);
+	free(data);
+}

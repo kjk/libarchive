@@ -151,6 +151,10 @@
 #define LARGEST_TABLE_SIZE MAINCODE_SIZE
 
 #define SFX_MAX_READAHEAD (1024 * 512)
+/* How far to look for an archive after data that isn't a part of it. */
+#define PREFIX_MAX_READAHEAD (1024 * 64)
+/* Less than the bid of any format that knows the data, more than raw. */
+#define PREFIX_BID 2
 
 /* Virtual Machine Properties */
 #define VM_MEMORY_SIZE 0x40000
@@ -835,6 +839,52 @@ archive_read_format_rar_has_encrypted_entries(struct archive_read *_a)
 }
 
 
+/* The checksum covers 13 bytes, or 14 with MHD_ENCRYPTVER. */
+static int
+is_main_header(const char *p)
+{
+  unsigned crc = archive_le16dec(p);
+
+  return (p[2] == MAIN_HEAD && archive_le16dec(p + 5) >= 13 &&
+      ((__archive_crc32(0, p + 2, 13 - 2) & 0xffff) == crc ||
+       (__archive_crc32(0, p + 2, 14 - 2) & 0xffff) == crc));
+}
+
+/*
+ * Find an archive that has something else before it, like a web page that was
+ * saved to the same file. Return its offset, or -1. The signature has to be
+ * followed by a main header with the right checksum.
+ */
+static ssize_t
+find_after_prefix(struct archive_read *a)
+{
+  const char *h, *p, *end;
+  ssize_t avail;
+  size_t min = 4096;
+  const size_t needed = 7 + 14; /* the signature and the main header */
+
+  for (;;) {
+    h = __archive_read_ahead(a, min, &avail);
+    if (h == NULL) {
+      /* The file is shorter than that. */
+      if (avail < (ssize_t)needed ||
+          (h = __archive_read_ahead(a, avail, NULL)) == NULL)
+        return (-1);
+      min = PREFIX_MAX_READAHEAD;
+    }
+    if (avail > PREFIX_MAX_READAHEAD)
+      avail = PREFIX_MAX_READAHEAD;
+    end = h + avail - needed + 1;
+    for (p = h; p < end && (p = memchr(p, 'R', end - p)) != NULL; p++) {
+      if (memcmp(p, RAR_SIGNATURE, 7) == 0 && is_main_header(p + 7))
+        return (p - h);
+    }
+    if (min >= PREFIX_MAX_READAHEAD)
+      return (-1);
+    min *= 4;
+  }
+}
+
 static int
 archive_read_format_rar_bid(struct archive_read *a, int best_bid)
 {
@@ -874,7 +924,8 @@ archive_read_format_rar_bid(struct archive_read *a, int best_bid)
         offset += 0x10;
       }
     }
-  }
+  } else if (best_bid < PREFIX_BID && find_after_prefix(a) > 0)
+    return (PREFIX_BID);
   return (0);
 }
 
@@ -994,6 +1045,12 @@ archive_read_format_rar_read_header(struct archive_read *a,
     ret = skip_sfx(a);
     if (ret < ARCHIVE_WARN)
       return (ret);
+  } else if (rar->found_first_header == 0 &&
+      memcmp(p, RAR_SIGNATURE, 7) != 0) {
+    ssize_t prefix = find_after_prefix(a);
+
+    if (prefix > 0)
+      __archive_read_consume(a, prefix);
   }
   rar->found_first_header = 1;
 

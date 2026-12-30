@@ -4657,3 +4657,109 @@ DEFINE_TEST(test_read_format_rar_stored_bad_crc)
   assertEqualIntA(a, ARCHIVE_OK, archive_read_close(a));
   assertEqualInt(ARCHIVE_OK, archive_read_free(a));
 }
+
+/* An archive with a.txt, for the tests with something before it. */
+static const unsigned char prefix_archive[] = {
+  0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00, 0xcf, 0x90, 0x73, 0x00, 0x00,
+  0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x93, 0xe9, 0x74, 0x00,
+  0x80, 0x25, 0x00, 0x07, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x02,
+  0xe2, 0x9c, 0x53, 0xa5, 0x21, 0x5a, 0x21, 0x5a, 0x1d, 0x30, 0x05, 0x00,
+  0x20, 0x00, 0x00, 0x00, 0x61, 0x2e, 0x74, 0x78, 0x74, 0x73, 0x74, 0x6f,
+  0x72, 0x65, 0x64, 0x0a, 0xc4, 0x3d, 0x7b, 0x00, 0x40, 0x07, 0x00
+};
+
+DEFINE_TEST(test_read_format_rar_after_other_data)
+{
+  /*
+   * The first signature isn't followed by a header, though the "s" is where a
+   * main header has its type.
+   */
+  static const char page[] = "<html>Rar!\x1a\x07\x00 isn't it yet</html>\n";
+  /* The search ends at 64 KB. */
+  static const size_t sizes[] = { 1, sizeof(page) - 1, 4090, 5000, 60000 };
+  const size_t max = 70000;
+  struct archive_entry *ae;
+  struct archive *a;
+  char buff[64];
+  unsigned char *data;
+  size_t i, block;
+
+  assert((data = malloc(max + sizeof(prefix_archive))) != NULL);
+  if (data == NULL)
+    return;
+  for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+    memset(data, 'R', max);
+    memcpy(data, page, sizes[i] < sizeof(page) ? sizes[i] : sizeof(page) - 1);
+    memcpy(data + sizes[i], prefix_archive, sizeof(prefix_archive));
+
+    for (block = 100; block <= 100000; block *= 1000) {
+      failure("%d bytes before the archive", (int)sizes[i]);
+      assert((a = archive_read_new()) != NULL);
+      assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_all(a));
+      assertEqualIntA(a, ARCHIVE_OK, read_open_memory_seek(a, data,
+          sizes[i] + sizeof(prefix_archive), block));
+      assertEqualIntA(a, ARCHIVE_OK, archive_read_next_header(a, &ae));
+      assertEqualInt(ARCHIVE_FORMAT_RAR, archive_format(a));
+      assertEqualString("a.txt", archive_entry_pathname(ae));
+      assertEqualIntA(a, 7, archive_read_data(a, buff, sizeof(buff)));
+      assertEqualMem("stored\n", buff, 7);
+      assertEqualInt(3, archive_seek_data(a, 3, SEEK_SET));
+      assertEqualIntA(a, 4, archive_read_data(a, buff, sizeof(buff)));
+      assertEqualMem("red\n", buff, 4);
+      assertEqualIntA(a, ARCHIVE_EOF, archive_read_next_header(a, &ae));
+      assertEqualInt(ARCHIVE_OK, archive_read_free(a));
+    }
+  }
+
+  /* Too far. */
+  memset(data, ' ', max);
+  memcpy(data + max, prefix_archive, sizeof(prefix_archive));
+  assert((a = archive_read_new()) != NULL);
+  assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_rar(a));
+  assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_rar5(a));
+  assertEqualIntA(a, ARCHIVE_FATAL,
+      archive_read_open_memory(a, data, max + sizeof(prefix_archive)));
+  assertEqualString("Unrecognized archive format", archive_error_string(a));
+  assertEqualInt(ARCHIVE_OK, archive_read_free(a));
+  free(data);
+}
+
+DEFINE_TEST(test_read_format_rar_inside_tar)
+{
+  /* A stored archive must not be taken for the one it is in. */
+  struct archive_entry *ae;
+  struct archive *a;
+  char buff[10240];
+  size_t used;
+  int rar_first;
+
+  assert((a = archive_write_new()) != NULL);
+  assertEqualIntA(a, ARCHIVE_OK, archive_write_set_format_ustar(a));
+  assertEqualIntA(a, ARCHIVE_OK,
+      archive_write_open_memory(a, buff, sizeof(buff), &used));
+  assert((ae = archive_entry_new()) != NULL);
+  archive_entry_set_pathname(ae, "inside.rar");
+  archive_entry_set_mode(ae, AE_IFREG | 0644);
+  archive_entry_set_size(ae, sizeof(prefix_archive));
+  assertEqualIntA(a, ARCHIVE_OK, archive_write_header(a, ae));
+  assertEqualIntA(a, sizeof(prefix_archive),
+      archive_write_data(a, prefix_archive, sizeof(prefix_archive)));
+  archive_entry_free(ae);
+  assertEqualIntA(a, ARCHIVE_OK, archive_write_close(a));
+  assertEqualInt(ARCHIVE_OK, archive_write_free(a));
+
+  for (rar_first = 0; rar_first < 2; rar_first++) {
+    assert((a = archive_read_new()) != NULL);
+    if (!rar_first)
+      assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_tar(a));
+    assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_rar(a));
+    assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_rar5(a));
+    if (rar_first)
+      assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_tar(a));
+    assertEqualIntA(a, ARCHIVE_OK, archive_read_open_memory(a, buff, used));
+    assertEqualIntA(a, ARCHIVE_OK, archive_read_next_header(a, &ae));
+    assertEqualString("inside.rar", archive_entry_pathname(ae));
+    assertEqualIntA(a, ARCHIVE_EOF, archive_read_next_header(a, &ae));
+    assertEqualInt(ARCHIVE_OK, archive_read_free(a));
+  }
+}
