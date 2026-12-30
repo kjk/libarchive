@@ -1,11 +1,12 @@
 // Compares what libarchive unpacks from all .cbr and .rar files in a directory
 // with what unrar does.
 //
-//   bun contrib/test-rar-report.ts DIR --unrar PATH --sha1 PATH [--jobs N] [--only TEXT] [--new]
+//   bun contrib/test-rar-report.ts DIR --unrar PATH --sha1 PATH [--jobs N] [--only TEXT] [--new | --failed]
 //
 // --sha1 is the test-rar-sha1 program, built with cmake -DENABLE_TEST_RAR=ON.
 // --only is for the archives with TEXT in their path, --new for those that
-// aren't in the report yet, to go on after an interrupted run.
+// aren't in the report yet, to go on after an interrupted run. --failed is for
+// those in the report with files unrar failed on, to unpack them with it again.
 //
 // DIR/libarchive-report.txt has for each archive its path relative to DIR, the
 // SHA-1 and the name of each file in it as unpacked by unrar, and the verdict:
@@ -24,11 +25,10 @@
 // are never in the report or a failure, only counted by type at the end. Volumes
 // other than the first are left out too.
 
-import { appendFileSync, closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync } from "node:fs";
-import { readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
+import { readdirSync, renameSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 type Item = { sha1: string; name: string }; // sha1 is "" when unrar failed
 type Archive = { path: string; items: Item[]; match?: boolean; why?: string };
@@ -43,9 +43,10 @@ const SHA1 = option("--sha1", "test-rar-sha1");
 const JOBS = parseInt(option("--jobs", "6"));
 const ONLY = option("--only");
 const NEW = args.includes("--new") && args.splice(args.indexOf("--new"), 1).length > 0;
+const FAILED = args.includes("--failed") && args.splice(args.indexOf("--failed"), 1).length > 0;
 const DIR = args[0];
 if (!DIR) {
-  console.error("usage: bun test-rar-report.ts DIR --unrar PATH --sha1 PATH [--jobs N] [--only TEXT] [--new]");
+  console.error("usage: bun test-rar-report.ts DIR --unrar PATH --sha1 PATH [--jobs N] [--only TEXT] [--new | --failed]");
   process.exit(2);
 }
 const REPORT = join(DIR, "libarchive-report.txt");
@@ -138,24 +139,27 @@ async function run(cmd: string[]): Promise<Run> {
 }
 
 const SWITCHES = ["-cfg-", "-p-", "-c-"];
+const crcOf = (data: Uint8Array) => Bun.hash.crc32(data).toString(16).padStart(8, "0");
 const sha1Of = (data: Uint8Array) => createHash("sha1").update(data).digest("hex");
 
-type Listed = { name: string; size: number };
+type Listed = { name: string; size: number; crc: string }; // crc is "" if not listed
 function parseList(text: string): Listed[] {
   const res: Listed[] = [];
   let name = "";
   let type = "";
   for (const line of text.split(/\r?\n/)) {
-    const m = line.match(/^ *(Name|Type|Size): (.*)$/);
+    // s: the name of the icon of a Mac OS folder ends with a CR
+    const m = line.match(/^ *(Name|Type|Size|CRC32): (.*)$/s);
     if (!m) continue;
     if (m[1] === "Name") {
       name = m[2];
       type = "";
     } else if (m[1] === "Type") {
       type = m[2];
-      if (type !== "Directory") res.push({ name: name.replaceAll("\\", "/"), size: -1 });
+      if (type !== "Directory") res.push({ name: name.replaceAll("\\", "/"), size: -1, crc: "" });
     } else if (type !== "" && type !== "Directory") {
-      res[res.length - 1].size = parseInt(m[2]);
+      if (m[1] === "Size") res[res.length - 1].size = parseInt(m[2]);
+      else res[res.length - 1].crc = m[2].toLowerCase();
     }
   }
   return res;
@@ -179,21 +183,29 @@ async function unpackWithUnrar(path: string): Promise<Item[] | string> {
     });
   }
   if (files.length === 0) return "unrar can't list it";
-  // some failed: they aren't in the directory
-  const tmp = mkdtempSync(join(tmpdir(), "test-rar-"));
-  try {
-    await run([UNRAR, "x", "-inul", "-o+", "-y", ...SWITCHES, path, tmp + "/"]);
-    return files.map((f) => {
-      try {
-        const data = readFileSync(join(tmp, f.name));
-        return { sha1: f.size < 0 || data.length === f.size ? sha1Of(data) : "", name: f.name };
-      } catch {
-        return { sha1: "", name: f.name };
-      }
-    });
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
+  // unrar also fails for damage that isn't in the files, so check each of them.
+  // They stay in memory: some names in archives aren't possible on disk.
+  // What is left of a broken header is listed as an empty file without a name.
+  const good = (f: Listed, data: Uint8Array, code: number) =>
+    f.name !== "" && data.length === f.size && (f.crc ? crcOf(data) === f.crc : code === 0);
+  const items: Item[] = [];
+  let pos = 0;
+  for (const f of files) {
+    let data = all.out.subarray(pos, pos + f.size);
+    let ok = total === all.out.length && good(f, data, all.code);
+    pos += f.size;
+    if (!ok && total !== all.out.length && f.size >= 0) {
+      // only a part of a damaged file is printed, so it isn't known where the
+      // others start: print them one by one
+      const same = files.filter((o) => o.name === f.name);
+      const one = await run([UNRAR, "p", "-inul", "-@", ...SWITCHES, path, f.name.replaceAll("/", sep)]);
+      const start = same.slice(0, same.indexOf(f)).reduce((n, o) => n + o.size, 0);
+      data = one.out.subarray(start, start + f.size);
+      ok = good(f, data, one.code);
+    }
+    items.push({ sha1: ok ? sha1Of(data) : "", name: f.name });
   }
+  return items;
 }
 
 // sets match and why
@@ -238,6 +250,7 @@ async function worker() {
   for (let n = paths.next(); !n.done; n = paths.next()) {
     const path = n.value;
     if (!path.includes(ONLY) || (NEW && old.has(path))) continue;
+    if (FAILED && !old.get(path)?.items.some((it) => !it.sha1)) continue;
     const full = join(DIR, path);
     const skip = (why: string) => skipped.set(why, [...(skipped.get(why) ?? []), path]);
     try {
@@ -248,7 +261,7 @@ async function worker() {
         continue;
       }
       const known = old.get(path);
-      const items = known ? known.items : await unpackWithUnrar(full);
+      const items = known && !FAILED ? known.items : await unpackWithUnrar(full);
       if (typeof items === "string") {
         skip(items);
         continue;
